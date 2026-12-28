@@ -1,16 +1,20 @@
 export const maxDuration = 30;
 
 const VOICE_CALL_URL = process.env.VOICE_CALL_URL || 'https://ai-voice-support.vercel.app';
-const CACHE_TTL_MS = 5 * 60 * 1000;
-const FAQ_TIMEOUT_MS = 4000;
-const PER_MODEL_TIMEOUT_MS = 6000;
+const CACHE_TTL_MS = 15 * 60 * 1000;
+const FAQ_COLD_TIMEOUT_MS = 7000;
+const FAQ_REFRESH_TIMEOUT_MS = 2500;
+const HEDGE_DELAY_MS = 2000;
+const PRIMARY_TIMEOUT_MS = 7500;
+const FALLBACK_TIMEOUT_MS = 5000;
 const MODEL_STICKY_MS = 3 * 60 * 1000;
+const MODEL_COOLDOWN_MS = 2 * 60 * 1000;
 const FALLBACK_REPLY =
   'Pasensya na po, may konting technical issue ngayon. Pakisubukan po ulit sandali.';
 
 interface FreeTierModel {
   id: string;
-  thinkingConfig: Record<string, unknown>;
+  thinkingConfig?: Record<string, unknown>;
 }
 
 const FREE_TIER_MODELS: FreeTierModel[] = [
@@ -18,8 +22,8 @@ const FREE_TIER_MODELS: FreeTierModel[] = [
   { id: 'gemini-4-hydrogen', thinkingConfig: { thinkingLevel: 'LOW' } },
   { id: 'gemini-3.8-flash', thinkingConfig: { thinkingLevel: 'LOW' } },
   { id: 'gemini-3.6-flash', thinkingConfig: { thinkingLevel: 'LOW' } },
-  { id: 'gemini-3.5-flash-lite', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
-  { id: 'gemini-3.1-flash-lite', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
+  { id: 'gemini-3.5-flash-lite' },
+  { id: 'gemini-3.1-flash-lite' },
   { id: 'gemini-3-flash-preview', thinkingConfig: { thinkingLevel: 'LOW' } },
   { id: 'gemini-2.5-flash-lite', thinkingConfig: { thinkingBudget: 0 } },
 ];
@@ -64,6 +68,7 @@ interface MessengerWebhookBody {
 
 let faqCache = { text: '', fetchedAt: 0 };
 let lastWorkingModel = { id: '', updatedAt: 0 };
+const failedUntil = new Map<string, number>();
 const sessions = new Map<string, GeminiContent[]>();
 const processedMids = new Set<string>();
 
@@ -106,10 +111,11 @@ async function getLiveFaq(): Promise<string> {
   const sheetsUrl = process.env.SHEETS_API_URL;
   if (!sheetsUrl) return faqCache.text;
 
+  const timeoutMs = faqCache.text ? FAQ_REFRESH_TIMEOUT_MS : FAQ_COLD_TIMEOUT_MS;
   try {
     const res = await fetch(sheetsUrl, {
       redirect: 'follow',
-      signal: AbortSignal.timeout(FAQ_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (res.ok) {
       const data = (await res.json()) as { knowledge_text?: string };
@@ -150,67 +156,205 @@ async function saveBooking(args: Record<string, string>): Promise<Record<string,
   }
 }
 
+async function fetchModel(
+  model: FreeTierModel,
+  apiKey: string,
+  systemPrompt: string,
+  contents: GeminiContent[],
+  timeoutMs: number,
+  cancelController: AbortController
+): Promise<{ data: GeminiResponse; model: string }> {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model.id}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const payload: Record<string, unknown> = {
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+    contents,
+    tools: [SAVE_BOOKING_TOOL],
+  };
+  if (model.thinkingConfig) {
+    payload.generationConfig = { thinkingConfig: model.thinkingConfig };
+  }
+
+  const localController = new AbortController();
+  const onParentAbort = () => localController.abort();
+  if (cancelController.signal.aborted) {
+    throw new Error(`${model.id} (aborted)`);
+  }
+  cancelController.signal.addEventListener('abort', onParentAbort, { once: true });
+  const timer = setTimeout(() => localController.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: localController.signal,
+      body: JSON.stringify(payload),
+    });
+
+    if (res.ok) {
+      const data = (await res.json()) as GeminiResponse;
+      failedUntil.delete(model.id);
+      lastWorkingModel = { id: model.id, updatedAt: Date.now() };
+      return { data, model: model.id };
+    }
+
+    const errText = await res.text();
+    if (res.status === 401) {
+      throw new Error(`Gemini API 401: ${errText}`);
+    }
+
+    failedUntil.set(model.id, Date.now() + MODEL_COOLDOWN_MS);
+    console.warn(`Skipping ${model.id} (${res.status}):`, errText.slice(0, 200));
+    throw new Error(`${model.id} (${res.status})`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith('Gemini API 401:')) {
+      throw err;
+    }
+    if (!cancelController.signal.aborted) {
+      failedUntil.set(model.id, Date.now() + MODEL_COOLDOWN_MS);
+      console.warn(`Skipping ${model.id} after error:`, msg);
+    }
+    throw new Error(`${model.id} (${msg})`);
+  } finally {
+    clearTimeout(timer);
+    cancelController.signal.removeEventListener('abort', onParentAbort);
+  }
+}
+
+async function raceModels(
+  models: FreeTierModel[],
+  apiKey: string,
+  systemPrompt: string,
+  contents: GeminiContent[],
+  timeoutMs: number,
+  staggerMs: number
+): Promise<{ data: GeminiResponse; model: string }> {
+  const controller = new AbortController();
+  const errors: string[] = [];
+
+  return new Promise((resolve, reject) => {
+    let remaining = models.length;
+    let settled = false;
+    let launchedSecond = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+
+    const finishSuccess = (result: { data: GeminiResponse; model: string }) => {
+      if (settled) return;
+      settled = true;
+      timers.forEach((t) => clearTimeout(t));
+      controller.abort();
+      resolve(result);
+    };
+
+    const finishError = (msg: string) => {
+      errors.push(msg);
+      remaining -= 1;
+      if (!settled && remaining <= 0) {
+        settled = true;
+        timers.forEach((t) => clearTimeout(t));
+        reject(new Error(errors.join(', ')));
+      }
+    };
+
+    const launchIndex = (index: number) => {
+      if (settled) return;
+      if (index === 1) {
+        if (launchedSecond) return;
+        launchedSecond = true;
+      }
+      const model = models[index];
+      fetchModel(model, apiKey, systemPrompt, contents, timeoutMs, controller).then(
+        finishSuccess,
+        (err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.startsWith('Gemini API 401:')) {
+            if (!settled) {
+              settled = true;
+              timers.forEach((t) => clearTimeout(t));
+              controller.abort();
+              reject(err);
+            }
+            return;
+          }
+          if (index === 0 && models.length > 1) {
+            launchIndex(1);
+          }
+          finishError(msg);
+        }
+      );
+    };
+
+    launchIndex(0);
+    if (models.length > 1) {
+      if (staggerMs > 0) {
+        timers.push(setTimeout(() => launchIndex(1), staggerMs));
+      } else {
+        launchIndex(1);
+      }
+    }
+  });
+}
+
 async function callGemini(
   systemPrompt: string,
   contents: GeminiContent[],
   preferredModel?: string
 ): Promise<{ data: GeminiResponse; model: string }> {
   const apiKey = process.env.GOOGLE_API_KEY ?? '';
-  const models = [...FREE_TIER_MODELS];
-  const isStickyValid =
-    Boolean(lastWorkingModel.id) && Date.now() - lastWorkingModel.updatedAt < MODEL_STICKY_MS;
-  const stickyId = preferredModel || (isStickyValid ? lastWorkingModel.id : '');
+  const now = Date.now();
+  const ordered = [...FREE_TIER_MODELS];
 
+  const isStickyFresh = now - lastWorkingModel.updatedAt < MODEL_STICKY_MS;
+  const stickyId = preferredModel || (isStickyFresh ? lastWorkingModel.id : '');
   if (stickyId) {
-    const idx = models.findIndex((m) => m.id === stickyId);
+    const idx = ordered.findIndex((m) => m.id === stickyId);
     if (idx > 0) {
-      const [picked] = models.splice(idx, 1);
-      models.unshift(picked);
+      const [picked] = ordered.splice(idx, 1);
+      ordered.unshift(picked);
     }
   }
 
-  const errors: string[] = [];
+  const healthy = ordered.filter((m) => (failedUntil.get(m.id) ?? 0) <= now);
+  const cooling = ordered.filter((m) => (failedUntil.get(m.id) ?? 0) > now);
+  const queue = [...healthy, ...cooling];
 
-  for (const model of models) {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model.id}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const primary = queue.shift();
+  if (!primary) {
+    throw new Error('No Gemini models configured');
+  }
 
+  const fastIdx = queue.findIndex((m) => m.id === 'gemini-3.5-flash-lite');
+  const fastBackup = fastIdx >= 0 ? queue.splice(fastIdx, 1)[0] : queue.shift();
+  const firstPair = fastBackup ? [primary, fastBackup] : [primary];
+  const allErrors: string[] = [];
+
+  try {
+    return await raceModels(
+      firstPair,
+      apiKey,
+      systemPrompt,
+      contents,
+      PRIMARY_TIMEOUT_MS,
+      HEDGE_DELAY_MS
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith('Gemini API 401:')) throw err;
+    allErrors.push(msg);
+  }
+
+  for (let i = 0; i < queue.length; i += 2) {
+    const pair = queue.slice(i, i + 2);
     try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(PER_MODEL_TIMEOUT_MS),
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents,
-          tools: [SAVE_BOOKING_TOOL],
-          generationConfig: { thinkingConfig: model.thinkingConfig },
-        }),
-      });
-
-      if (res.ok) {
-        const data = (await res.json()) as GeminiResponse;
-        lastWorkingModel = { id: model.id, updatedAt: Date.now() };
-        return { data, model: model.id };
-      }
-
-      const errText = await res.text();
-      errors.push(`${model.id} (${res.status})`);
-      console.warn(`Skipping ${model.id} (${res.status}):`, errText.slice(0, 200));
-
-      if (res.status === 401) {
-        throw new Error(`Gemini API 401: ${errText}`);
-      }
+      return await raceModels(pair, apiKey, systemPrompt, contents, FALLBACK_TIMEOUT_MS, 0);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.startsWith('Gemini API 401:')) {
-        throw err;
-      }
-      errors.push(`${model.id} (${msg})`);
-      console.warn(`Skipping ${model.id} after error:`, msg);
+      if (msg.startsWith('Gemini API 401:')) throw err;
+      allErrors.push(msg);
     }
   }
 
-  throw new Error(`All free-tier Gemini models failed: ${errors.join(', ')}`);
+  throw new Error(`All free-tier Gemini models failed: ${allErrors.join(', ')}`);
 }
 
 async function generateReply(senderId: string, userText: string): Promise<string> {
