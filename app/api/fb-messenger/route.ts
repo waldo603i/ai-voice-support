@@ -127,7 +127,7 @@ async function saveBooking(args: Record<string, string>): Promise<Record<string,
 
 async function callGemini(
   systemPrompt: string,
-  contents: GeminiContent[],
+  contents: GeminiContent[]
 ): Promise<GeminiResponse> {
   const apiKey = process.env.GOOGLE_API_KEY ?? '';
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
@@ -213,8 +213,10 @@ async function sendFacebookReply(recipientId: string, replyText: string): Promis
   let message: Record<string, unknown>;
   if (replyText.includes('[CALL_BUTTON]')) {
     const cleanText =
-      replyText.replace(/\[CALL_BUTTON\]/g, '').trim().slice(0, 600) ||
-      'Tap below to start a live voice call with BrightSmile Dental Studio:';
+      replyText
+        .replace(/\[CALL_BUTTON\]/g, '')
+        .trim()
+        .slice(0, 600) || 'Tap below to start a live voice call with BrightSmile Dental Studio:';
 
     message = {
       attachment: {
