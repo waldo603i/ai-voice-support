@@ -1,9 +1,8 @@
 export const maxDuration = 30;
 
-const VOICE_CALL_URL = (process.env.VOICE_CALL_URL || 'https://ai-voice-support.vercel.app').replace(
-  /\/+$/,
-  ''
-);
+const VOICE_CALL_URL = (
+  process.env.VOICE_CALL_URL || 'https://ai-voice-support.vercel.app'
+).replace(/\/+$/, '');
 const BOOKING_BASE_URL = (process.env.BOOKING_URL || VOICE_CALL_URL).replace(/\/+$/, '');
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const FAQ_COLD_TIMEOUT_MS = 7000;
@@ -630,7 +629,8 @@ Strict Booking Rules (NO Double-Booking):
         forceCalendar = false;
       } else if (st === 'clinic_closed' || st === 'day_full' || st === 'past_date') {
         forceCalendar = true;
-        calendarDate = typeof toolResult.next_open_date === 'string' ? toolResult.next_open_date : '';
+        calendarDate =
+          typeof toolResult.next_open_date === 'string' ? toolResult.next_open_date : '';
         if (Array.isArray(toolResult.available_slots) && toolResult.next_open_date) {
           offeredDate = String(toolResult.next_open_date);
           offeredSlots = toolResult.available_slots as string[];
