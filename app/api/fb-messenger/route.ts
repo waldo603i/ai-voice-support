@@ -1,11 +1,25 @@
 export const maxDuration = 30;
 
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 const VOICE_CALL_URL = process.env.VOICE_CALL_URL || 'https://ai-voice-support.vercel.app';
 const CACHE_TTL_MS = 5 * 60 * 1000;
+const PER_MODEL_TIMEOUT_MS = 10000;
+const FALLBACK_REPLY =
+  'Pasensya na po, may konting technical issue ngayon. Pakisubukan po ulit sandali.';
+
+const FREE_TIER_MODELS = [
+  'gemini-helium',
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3-flash-preview',
+  'gemini-2.5-flash-lite',
+];
 
 interface GeminiPart {
   text?: string;
+  thought?: boolean;
   functionCall?: {
     name: string;
     args?: Record<string, string>;
@@ -127,26 +141,59 @@ async function saveBooking(args: Record<string, string>): Promise<Record<string,
 
 async function callGemini(
   systemPrompt: string,
-  contents: GeminiContent[]
-): Promise<GeminiResponse> {
+  contents: GeminiContent[],
+  preferredModel?: string
+): Promise<{ data: GeminiResponse; model: string }> {
   const apiKey = process.env.GOOGLE_API_KEY ?? '';
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents,
-      tools: [SAVE_BOOKING_TOOL],
-    }),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Gemini API ${res.status}: ${errText}`);
+  const models = [...FREE_TIER_MODELS];
+  if (preferredModel) {
+    const idx = models.indexOf(preferredModel);
+    if (idx > 0) {
+      models.splice(idx, 1);
+      models.unshift(preferredModel);
+    }
   }
-  return (await res.json()) as GeminiResponse;
+
+  const errors: string[] = [];
+
+  for (const model of models) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(PER_MODEL_TIMEOUT_MS),
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents,
+          tools: [SAVE_BOOKING_TOOL],
+        }),
+      });
+
+      if (res.ok) {
+        const data = (await res.json()) as GeminiResponse;
+        return { data, model };
+      }
+
+      const errText = await res.text();
+      errors.push(`${model} (${res.status})`);
+      console.warn(`Skipping ${model} (${res.status}):`, errText.slice(0, 200));
+
+      if (res.status === 401) {
+        throw new Error(`Gemini API 401: ${errText}`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('Gemini API 401:')) {
+        throw err;
+      }
+      errors.push(`${model} (${msg})`);
+      console.warn(`Skipping ${model} after error:`, msg);
+    }
+  }
+
+  throw new Error(`All free-tier Gemini models failed: ${errors.join(', ')}`);
 }
 
 async function generateReply(senderId: string, userText: string): Promise<string> {
@@ -166,7 +213,9 @@ Rules:
   const history = sessions.get(senderId) ?? [];
   const contents: GeminiContent[] = [...history, { role: 'user', parts: [{ text: userText }] }];
 
-  let data = await callGemini(systemPrompt, contents);
+  const firstTurn = await callGemini(systemPrompt, contents);
+  let data = firstTurn.data;
+  let usedModel = firstTurn.model;
   const candidate = data.candidates?.[0]?.content;
   let parts: GeminiPart[] = candidate?.parts ?? [];
 
@@ -186,15 +235,20 @@ Rules:
       ],
     });
 
-    data = await callGemini(systemPrompt, contents);
+    const followUp = await callGemini(systemPrompt, contents, usedModel);
+    data = followUp.data;
+    usedModel = followUp.model;
     parts = data.candidates?.[0]?.content?.parts ?? [];
   }
 
-  const replyText =
-    parts
-      .map((p) => p.text ?? '')
-      .join('')
-      .trim() || 'Pasensya na po, may konting technical issue ngayon. Pakisubukan po ulit sandali.';
+  console.log(`Replied using ${usedModel}`);
+
+  const rawReply = parts
+    .filter((p) => !p.thought)
+    .map((p) => p.text ?? '')
+    .join('')
+    .trim();
+  const replyText = rawReply || FALLBACK_REPLY;
 
   const updatedHistory: GeminiContent[] = [
     ...history,
