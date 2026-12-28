@@ -2,19 +2,26 @@ export const maxDuration = 30;
 
 const VOICE_CALL_URL = process.env.VOICE_CALL_URL || 'https://ai-voice-support.vercel.app';
 const CACHE_TTL_MS = 5 * 60 * 1000;
-const PER_MODEL_TIMEOUT_MS = 10000;
+const FAQ_TIMEOUT_MS = 4000;
+const PER_MODEL_TIMEOUT_MS = 6000;
+const MODEL_STICKY_MS = 3 * 60 * 1000;
 const FALLBACK_REPLY =
   'Pasensya na po, may konting technical issue ngayon. Pakisubukan po ulit sandali.';
 
-const FREE_TIER_MODELS = [
-  'gemini-helium',
-  'gemini-4-hydrogen',
-  'gemini-3.8-flash',
-  'gemini-3.6-flash',
-  'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite',
-  'gemini-3-flash-preview',
-  'gemini-2.5-flash-lite',
+interface FreeTierModel {
+  id: string;
+  thinkingConfig: Record<string, unknown>;
+}
+
+const FREE_TIER_MODELS: FreeTierModel[] = [
+  { id: 'gemini-helium', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
+  { id: 'gemini-4-hydrogen', thinkingConfig: { thinkingLevel: 'LOW' } },
+  { id: 'gemini-3.8-flash', thinkingConfig: { thinkingLevel: 'LOW' } },
+  { id: 'gemini-3.6-flash', thinkingConfig: { thinkingLevel: 'LOW' } },
+  { id: 'gemini-3.5-flash-lite', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
+  { id: 'gemini-3.1-flash-lite', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
+  { id: 'gemini-3-flash-preview', thinkingConfig: { thinkingLevel: 'LOW' } },
+  { id: 'gemini-2.5-flash-lite', thinkingConfig: { thinkingBudget: 0 } },
 ];
 
 interface GeminiPart {
@@ -56,6 +63,7 @@ interface MessengerWebhookBody {
 }
 
 let faqCache = { text: '', fetchedAt: 0 };
+let lastWorkingModel = { id: '', updatedAt: 0 };
 const sessions = new Map<string, GeminiContent[]>();
 const processedMids = new Set<string>();
 
@@ -99,7 +107,10 @@ async function getLiveFaq(): Promise<string> {
   if (!sheetsUrl) return faqCache.text;
 
   try {
-    const res = await fetch(sheetsUrl, { redirect: 'follow' });
+    const res = await fetch(sheetsUrl, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(FAQ_TIMEOUT_MS),
+    });
     if (res.ok) {
       const data = (await res.json()) as { knowledge_text?: string };
       if (data.knowledge_text) {
@@ -146,18 +157,22 @@ async function callGemini(
 ): Promise<{ data: GeminiResponse; model: string }> {
   const apiKey = process.env.GOOGLE_API_KEY ?? '';
   const models = [...FREE_TIER_MODELS];
-  if (preferredModel) {
-    const idx = models.indexOf(preferredModel);
+  const isStickyValid =
+    Boolean(lastWorkingModel.id) && Date.now() - lastWorkingModel.updatedAt < MODEL_STICKY_MS;
+  const stickyId = preferredModel || (isStickyValid ? lastWorkingModel.id : '');
+
+  if (stickyId) {
+    const idx = models.findIndex((m) => m.id === stickyId);
     if (idx > 0) {
-      models.splice(idx, 1);
-      models.unshift(preferredModel);
+      const [picked] = models.splice(idx, 1);
+      models.unshift(picked);
     }
   }
 
   const errors: string[] = [];
 
   for (const model of models) {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model.id}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
     try {
       const res = await fetch(endpoint, {
@@ -168,17 +183,19 @@ async function callGemini(
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents,
           tools: [SAVE_BOOKING_TOOL],
+          generationConfig: { thinkingConfig: model.thinkingConfig },
         }),
       });
 
       if (res.ok) {
         const data = (await res.json()) as GeminiResponse;
-        return { data, model };
+        lastWorkingModel = { id: model.id, updatedAt: Date.now() };
+        return { data, model: model.id };
       }
 
       const errText = await res.text();
-      errors.push(`${model} (${res.status})`);
-      console.warn(`Skipping ${model} (${res.status}):`, errText.slice(0, 200));
+      errors.push(`${model.id} (${res.status})`);
+      console.warn(`Skipping ${model.id} (${res.status}):`, errText.slice(0, 200));
 
       if (res.status === 401) {
         throw new Error(`Gemini API 401: ${errText}`);
@@ -188,8 +205,8 @@ async function callGemini(
       if (msg.startsWith('Gemini API 401:')) {
         throw err;
       }
-      errors.push(`${model} (${msg})`);
-      console.warn(`Skipping ${model} after error:`, msg);
+      errors.push(`${model.id} (${msg})`);
+      console.warn(`Skipping ${model.id} after error:`, msg);
     }
   }
 
@@ -258,6 +275,25 @@ Rules:
   sessions.set(senderId, updatedHistory);
 
   return replyText;
+}
+
+async function sendTypingIndicator(recipientId: string): Promise<void> {
+  const token = process.env.FB_PAGE_ACCESS_TOKEN ?? '';
+  if (!token) return;
+  const url = `https://graph.facebook.com/v21.0/me/messages?access_token=${encodeURIComponent(token)}`;
+
+  try {
+    await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        recipient: { id: recipientId },
+        sender_action: 'typing_on',
+      }),
+    });
+  } catch {
+    // Ignore typing indicator errors
+  }
 }
 
 async function sendFacebookReply(recipientId: string, replyText: string): Promise<void> {
@@ -350,7 +386,10 @@ export async function POST(request: Request): Promise<Response> {
         const senderId = event.sender?.id;
         if (!senderId) continue;
 
-        const replyText = await generateReply(senderId, event.message.text);
+        const [replyText] = await Promise.all([
+          generateReply(senderId, event.message.text),
+          sendTypingIndicator(senderId),
+        ]);
         await sendFacebookReply(senderId, replyText);
       }
     }
