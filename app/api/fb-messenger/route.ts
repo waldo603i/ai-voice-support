@@ -1,0 +1,307 @@
+export const maxDuration = 30;
+
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+const VOICE_CALL_URL = process.env.VOICE_CALL_URL || 'https://ai-voice-support.vercel.app';
+const CACHE_TTL_MS = 5 * 60 * 1000;
+
+interface GeminiPart {
+  text?: string;
+  functionCall?: {
+    name: string;
+    args?: Record<string, string>;
+  };
+  functionResponse?: {
+    name: string;
+    response: Record<string, unknown>;
+  };
+}
+
+interface GeminiContent {
+  role: string;
+  parts: GeminiPart[];
+}
+
+interface GeminiResponse {
+  candidates?: Array<{
+    content?: GeminiContent;
+  }>;
+}
+
+interface MessengerWebhookBody {
+  object?: string;
+  entry?: Array<{
+    messaging?: Array<{
+      sender?: { id?: string };
+      message?: {
+        mid?: string;
+        text?: string;
+        is_echo?: boolean;
+      };
+    }>;
+  }>;
+}
+
+let faqCache = { text: '', fetchedAt: 0 };
+const sessions = new Map<string, GeminiContent[]>();
+const processedMids = new Set<string>();
+
+const SAVE_BOOKING_TOOL = {
+  functionDeclarations: [
+    {
+      name: 'save_booking',
+      description:
+        "Save a dental appointment booking, reschedule, emergency slot, or callback request to the clinic database and return a ticket_id. Only call this after collecting the patient's name, phone number, service/concern, and preferred date/time.",
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          customer_name: { type: 'STRING', description: 'Full name of the patient' },
+          contact: { type: 'STRING', description: 'Patient mobile phone number' },
+          request_type: {
+            type: 'STRING',
+            description: 'Booking, Reschedule, Emergency, or Callback',
+          },
+          details: {
+            type: 'STRING',
+            description: 'Dental service requested or symptom/concern',
+          },
+          preferred_date: {
+            type: 'STRING',
+            description: 'Preferred appointment date and time, or N/A',
+          },
+        },
+        required: ['customer_name', 'contact', 'request_type', 'details', 'preferred_date'],
+      },
+    },
+  ],
+};
+
+async function getLiveFaq(): Promise<string> {
+  const now = Date.now();
+  if (faqCache.text && now - faqCache.fetchedAt < CACHE_TTL_MS) {
+    return faqCache.text;
+  }
+
+  const sheetsUrl = process.env.SHEETS_API_URL;
+  if (!sheetsUrl) return faqCache.text;
+
+  try {
+    const res = await fetch(sheetsUrl, { redirect: 'follow' });
+    if (res.ok) {
+      const data = (await res.json()) as { knowledge_text?: string };
+      if (data.knowledge_text) {
+        faqCache = { text: String(data.knowledge_text).trim(), fetchedAt: now };
+      }
+    }
+  } catch (err) {
+    console.error('Failed to fetch live FAQ:', err);
+  }
+  return faqCache.text;
+}
+
+async function saveBooking(args: Record<string, string>): Promise<Record<string, unknown>> {
+  const sheetsUrl = process.env.SHEETS_API_URL;
+  if (!sheetsUrl) {
+    return { status: 'error', message: 'Booking service is not configured.' };
+  }
+
+  try {
+    const res = await fetch(sheetsUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      redirect: 'follow',
+      body: JSON.stringify({
+        channel: 'messenger',
+        customer_name: args.customer_name || '',
+        contact: args.contact || '',
+        request_type: args.request_type || 'Booking',
+        details: args.details || '',
+        preferred_date: args.preferred_date || 'N/A',
+      }),
+    });
+    return (await res.json()) as Record<string, unknown>;
+  } catch (err) {
+    console.error('Failed to save booking:', err);
+    return { status: 'error', message: 'Could not save right now. Please try again.' };
+  }
+}
+
+async function callGemini(
+  systemPrompt: string,
+  contents: GeminiContent[],
+): Promise<GeminiResponse> {
+  const apiKey = process.env.GOOGLE_API_KEY ?? '';
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      contents,
+      tools: [SAVE_BOOKING_TOOL],
+    }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Gemini API ${res.status}: ${errText}`);
+  }
+  return (await res.json()) as GeminiResponse;
+}
+
+async function generateReply(senderId: string, userText: string): Promise<string> {
+  const liveFaq = await getLiveFaq();
+  const systemPrompt = `You are the friendly front-desk assistant for BrightSmile Dental Studio on Facebook Messenger.
+Match the patient's language (English or polite Tagalog/Taglish).
+
+Always answer strictly from this live clinic database:
+${liveFaq || "Clinic details are temporarily unavailable. Offer to take the patient's details for a callback."}
+
+Rules:
+- Keep replies short and natural (1 to 3 sentences, no bullet lists or markdown).
+- Never diagnose conditions or prescribe medication.
+- If the patient wants to book, reschedule, report a dental emergency, or request a callback, collect their name, phone number, service/concern, and preferred date/time. Once you have all four, call save_booking and share the returned ticket_id.
+- If the patient asks to call or speak by voice, end your reply with the exact token [CALL_BUTTON].`;
+
+  const history = sessions.get(senderId) ?? [];
+  const contents: GeminiContent[] = [...history, { role: 'user', parts: [{ text: userText }] }];
+
+  let data = await callGemini(systemPrompt, contents);
+  const candidate = data.candidates?.[0]?.content;
+  let parts: GeminiPart[] = candidate?.parts ?? [];
+
+  const fnCallPart = parts.find((p) => p.functionCall);
+  if (candidate && fnCallPart?.functionCall?.name === 'save_booking') {
+    const toolResult = await saveBooking(fnCallPart.functionCall.args ?? {});
+    contents.push(candidate);
+    contents.push({
+      role: 'user',
+      parts: [
+        {
+          functionResponse: {
+            name: 'save_booking',
+            response: toolResult,
+          },
+        },
+      ],
+    });
+
+    data = await callGemini(systemPrompt, contents);
+    parts = data.candidates?.[0]?.content?.parts ?? [];
+  }
+
+  const replyText =
+    parts
+      .map((p) => p.text ?? '')
+      .join('')
+      .trim() || 'Pasensya na po, may konting technical issue ngayon. Pakisubukan po ulit sandali.';
+
+  const updatedHistory: GeminiContent[] = [
+    ...history,
+    { role: 'user', parts: [{ text: userText }] },
+    { role: 'model', parts: [{ text: replyText }] },
+  ].slice(-10);
+  sessions.set(senderId, updatedHistory);
+
+  return replyText;
+}
+
+async function sendFacebookReply(recipientId: string, replyText: string): Promise<void> {
+  const token = process.env.FB_PAGE_ACCESS_TOKEN ?? '';
+  const url = `https://graph.facebook.com/v21.0/me/messages?access_token=${encodeURIComponent(token)}`;
+
+  let message: Record<string, unknown>;
+  if (replyText.includes('[CALL_BUTTON]')) {
+    const cleanText =
+      replyText.replace(/\[CALL_BUTTON\]/g, '').trim().slice(0, 600) ||
+      'Tap below to start a live voice call with BrightSmile Dental Studio:';
+
+    message = {
+      attachment: {
+        type: 'template',
+        payload: {
+          template_type: 'button',
+          text: cleanText,
+          buttons: [
+            {
+              type: 'web_url',
+              url: VOICE_CALL_URL,
+              title: 'Start Call Now',
+            },
+          ],
+        },
+      },
+    };
+  } else {
+    message = { text: replyText };
+  }
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      recipient: { id: recipientId },
+      messaging_type: 'RESPONSE',
+      message,
+    }),
+  });
+
+  if (!res.ok) {
+    console.error('Facebook Send API error:', res.status, await res.text());
+  }
+}
+
+export async function GET(request: Request): Promise<Response> {
+  const { searchParams } = new URL(request.url);
+  const mode = searchParams.get('hub.mode');
+  const token = searchParams.get('hub.verify_token');
+  const challenge = searchParams.get('hub.challenge');
+
+  if (mode === 'subscribe' && token && token === process.env.FB_VERIFY_TOKEN) {
+    return new Response(challenge ?? '', { status: 200 });
+  }
+
+  if (!mode && !token) {
+    return new Response('BrightSmile Messenger webhook is live.', { status: 200 });
+  }
+
+  return new Response('Forbidden', { status: 403 });
+}
+
+export async function POST(request: Request): Promise<Response> {
+  try {
+    const body = (await request.json()) as MessengerWebhookBody;
+    if (body.object !== 'page') {
+      return new Response('Not Found', { status: 404 });
+    }
+
+    for (const entry of body.entry ?? []) {
+      for (const event of entry.messaging ?? []) {
+        if (!event.message || event.message.is_echo || !event.message.text) {
+          continue;
+        }
+
+        const mid = event.message.mid;
+        if (mid) {
+          if (processedMids.has(mid)) continue;
+          processedMids.add(mid);
+          if (processedMids.size > 200) {
+            const firstMid = processedMids.values().next().value;
+            if (firstMid) processedMids.delete(firstMid);
+          }
+        }
+
+        const senderId = event.sender?.id;
+        if (!senderId) continue;
+
+        const replyText = await generateReply(senderId, event.message.text);
+        await sendFacebookReply(senderId, replyText);
+      }
+    }
+
+    return new Response('EVENT_RECEIVED', { status: 200 });
+  } catch (err) {
+    console.error('Webhook error:', err);
+    return new Response('EVENT_RECEIVED', { status: 200 });
+  }
+}
