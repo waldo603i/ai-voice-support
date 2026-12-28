@@ -1,6 +1,10 @@
 export const maxDuration = 30;
 
-const VOICE_CALL_URL = process.env.VOICE_CALL_URL || 'https://ai-voice-support.vercel.app';
+const VOICE_CALL_URL = (process.env.VOICE_CALL_URL || 'https://ai-voice-support.vercel.app').replace(
+  /\/+$/,
+  ''
+);
+const BOOKING_BASE_URL = (process.env.BOOKING_URL || VOICE_CALL_URL).replace(/\/+$/, '');
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const FAQ_COLD_TIMEOUT_MS = 7000;
 const FAQ_REFRESH_TIMEOUT_MS = 2500;
@@ -9,6 +13,8 @@ const PRIMARY_TIMEOUT_MS = 7500;
 const FALLBACK_TIMEOUT_MS = 5000;
 const MODEL_STICKY_MS = 3 * 60 * 1000;
 const MODEL_COOLDOWN_MS = 2 * 60 * 1000;
+const SHEETS_ACTION_TIMEOUT_MS = 8500;
+const CLINIC_TIMEZONE = 'Asia/Manila';
 const FALLBACK_REPLY =
   'Pasensya na po, may konting technical issue ngayon. Pakisubukan po ulit sandali.';
 
@@ -52,15 +58,31 @@ interface GeminiResponse {
   }>;
 }
 
+interface QuickReply {
+  content_type: 'text';
+  title: string;
+  payload: string;
+}
+
+interface OutgoingReply {
+  text: string;
+  kind: 'text' | 'calendar' | 'call';
+  calendarDate?: string;
+  quickReplies?: QuickReply[];
+}
+
 interface MessengerWebhookBody {
   object?: string;
   entry?: Array<{
     messaging?: Array<{
+      timestamp?: number;
       sender?: { id?: string };
+      postback?: { payload?: string; title?: string };
       message?: {
         mid?: string;
         text?: string;
         is_echo?: boolean;
+        quick_reply?: { payload?: string };
       };
     }>;
   }>;
@@ -72,12 +94,27 @@ const failedUntil = new Map<string, number>();
 const sessions = new Map<string, GeminiContent[]>();
 const processedMids = new Set<string>();
 
-const SAVE_BOOKING_TOOL = {
+const CLINIC_TOOLS = {
   functionDeclarations: [
+    {
+      name: 'check_availability',
+      description:
+        'Check open 30-minute appointment slots for a given date (YYYY-MM-DD in Manila time). Always call this when a patient asks about a date, picks a date, or asks for another day.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          date: {
+            type: 'STRING',
+            description: 'Date in YYYY-MM-DD format (Manila time)',
+          },
+        },
+        required: ['date'],
+      },
+    },
     {
       name: 'save_booking',
       description:
-        "Save a dental appointment booking, reschedule, emergency slot, or callback request to the clinic database and return a ticket_id. Only call this after collecting the patient's name, phone number, service/concern, and preferred date/time.",
+        'Save a confirmed dental booking, reschedule, emergency slot, or callback request and return a ticket_id. ONLY call this AFTER checking the slot is open AND after the patient explicitly confirms their double-checked name, phone number, service, date, and 30-minute time slot.',
       parameters: {
         type: 'OBJECT',
         properties: {
@@ -93,7 +130,8 @@ const SAVE_BOOKING_TOOL = {
           },
           preferred_date: {
             type: 'STRING',
-            description: 'Preferred appointment date and time, or N/A',
+            description:
+              'Strict 24-hour Manila slot YYYY-MM-DD HH:mm aligned to 30-min intervals (e.g. 2026-12-29 09:30), or N/A only for Callback',
           },
         },
         required: ['customer_name', 'contact', 'request_type', 'details', 'preferred_date'],
@@ -101,6 +139,148 @@ const SAVE_BOOKING_TOOL = {
     },
   ],
 };
+
+function getManilaTodayYMD(): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: CLINIC_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+}
+
+function getManilaNowLabel(): string {
+  return new Intl.DateTimeFormat('en-PH', {
+    timeZone: CLINIC_TIMEZONE,
+    weekday: 'long',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date());
+}
+
+function addDaysYMD(ymd: string, days: number): string {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
+function getNextOpenDateYMD(ymd: string): string {
+  let candidate = addDaysYMD(ymd, 1);
+  for (let i = 0; i < 7; i++) {
+    const [y, m, d] = candidate.split('-').map(Number);
+    const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+    if (dow !== 0) return candidate; // Skip closed Sunday
+    candidate = addDaysYMD(candidate, 1);
+  }
+  return candidate;
+}
+
+function formatPrettyDate(ymd: string): string {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d, 12));
+  return new Intl.DateTimeFormat('en-PH', {
+    timeZone: 'UTC',
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(dt);
+}
+
+function toDisplayTime(hhmm: string): string {
+  const [hStr, mStr] = hhmm.split(':');
+  const h = Number(hStr);
+  const suffix = h >= 12 ? 'PM' : 'AM';
+  const hr12 = h % 12 === 0 ? 12 : h % 12;
+  return `${hr12}:${mStr} ${suffix}`;
+}
+
+function hhmmToMins(hhmm: string): number {
+  const [h, m] = hhmm.split(':').map(Number);
+  return h * 60 + m;
+}
+
+function selectWindowSlots(slots: string[], focusSlot?: string): string[] {
+  const maxSlots = 11; // Leaves room for Next Day + Pick Date within Messenger's 13-button cap
+  if (slots.length <= maxSlots) return slots;
+  if (!focusSlot) return slots.slice(0, maxSlots);
+
+  const targetMins = hhmmToMins(focusSlot);
+  let closestIdx = 0;
+  let bestDiff = Infinity;
+  for (let i = 0; i < slots.length; i++) {
+    const diff = Math.abs(hhmmToMins(slots[i]) - targetMins);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      closestIdx = i;
+    }
+  }
+
+  let start = Math.max(0, closestIdx - Math.floor(maxSlots / 2));
+  if (start + maxSlots > slots.length) {
+    start = slots.length - maxSlots;
+  }
+  return slots.slice(start, start + maxSlots);
+}
+
+function buildSlotQuickReplies(date: string, slots: string[], focusSlot?: string): QuickReply[] {
+  const picked = selectWindowSlots(slots, focusSlot);
+  const replies: QuickReply[] = picked.map((hhmm) => ({
+    content_type: 'text',
+    title: toDisplayTime(hhmm).slice(0, 20),
+    payload: `SLOT:${date}|${hhmm}`,
+  }));
+
+  const nextOpen = getNextOpenDateYMD(date);
+  replies.push({
+    content_type: 'text',
+    title: 'Next Day',
+    payload: `NEXT_DAY:${nextOpen}`,
+  });
+  replies.push({
+    content_type: 'text',
+    title: 'Pick Date 📅',
+    payload: 'OPEN_CALENDAR',
+  });
+  return replies.slice(0, 13);
+}
+
+function buildConfirmQuickReplies(date?: string): QuickReply[] {
+  return [
+    {
+      content_type: 'text',
+      title: 'Confirm Booking',
+      payload: 'CONFIRM_BOOKING',
+    },
+    {
+      content_type: 'text',
+      title: 'Change Time',
+      payload: date ? `OPEN_SLOTS:${date}` : 'OPEN_CALENDAR',
+    },
+    {
+      content_type: 'text',
+      title: 'Pick Date 📅',
+      payload: 'OPEN_CALENDAR',
+    },
+  ];
+}
+
+function appendSessionTurn(senderId: string, userText: string, modelText: string): void {
+  const history = sessions.get(senderId) ?? [];
+  const updated: GeminiContent[] = [
+    ...history,
+    { role: 'user', parts: [{ text: userText }] },
+    { role: 'model', parts: [{ text: modelText }] },
+  ].slice(-12);
+  sessions.set(senderId, updated);
+}
 
 async function getLiveFaq(): Promise<string> {
   const now = Date.now();
@@ -129,6 +309,28 @@ async function getLiveFaq(): Promise<string> {
   return faqCache.text;
 }
 
+async function getAvailableSlots(date: string): Promise<Record<string, unknown>> {
+  const sheetsUrl = process.env.SHEETS_API_URL;
+  if (!sheetsUrl) {
+    return { status: 'error', message: 'Booking service is not configured.' };
+  }
+
+  const sep = sheetsUrl.includes('?') ? '&' : '?';
+  const url = `${sheetsUrl}${sep}action=slots&date=${encodeURIComponent(date)}`;
+
+  try {
+    const res = await fetch(url, {
+      redirect: 'follow',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(SHEETS_ACTION_TIMEOUT_MS),
+    });
+    return (await res.json()) as Record<string, unknown>;
+  } catch (err) {
+    console.error('Failed to check slots:', err);
+    return { status: 'error', message: 'Could not check open slots right now.' };
+  }
+}
+
 async function saveBooking(args: Record<string, string>): Promise<Record<string, unknown>> {
   const sheetsUrl = process.env.SHEETS_API_URL;
   if (!sheetsUrl) {
@@ -140,6 +342,7 @@ async function saveBooking(args: Record<string, string>): Promise<Record<string,
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       redirect: 'follow',
+      signal: AbortSignal.timeout(SHEETS_ACTION_TIMEOUT_MS),
       body: JSON.stringify({
         channel: 'messenger',
         customer_name: args.customer_name || '',
@@ -168,7 +371,7 @@ async function fetchModel(
   const payload: Record<string, unknown> = {
     systemInstruction: { parts: [{ text: systemPrompt }] },
     contents,
-    tools: [SAVE_BOOKING_TOOL],
+    tools: [CLINIC_TOOLS],
   };
   if (model.thinkingConfig) {
     payload.generationConfig = { thinkingConfig: model.thinkingConfig };
@@ -357,68 +560,181 @@ async function callGemini(
   throw new Error(`All free-tier Gemini models failed: ${allErrors.join(', ')}`);
 }
 
-async function generateReply(senderId: string, userText: string): Promise<string> {
+async function generateReply(senderId: string, userText: string): Promise<OutgoingReply> {
   const liveFaq = await getLiveFaq();
+  const nowLabel = getManilaNowLabel();
+  const todayYMD = getManilaTodayYMD();
+
   const systemPrompt = `You are the friendly front-desk assistant for BrightSmile Dental Studio on Facebook Messenger.
+Current date and time in Manila (Asia/Manila): ${nowLabel} (today is ${todayYMD}).
 Match the patient's language (English or polite Tagalog/Taglish).
 
 Always answer strictly from this live clinic database:
 ${liveFaq || "Clinic details are temporarily unavailable. Offer to take the patient's details for a callback."}
 
-Rules:
-- Keep replies short and natural (1 to 3 sentences, no bullet lists or markdown).
-- Never diagnose conditions or prescribe medication.
-- If the patient wants to book, reschedule, report a dental emergency, or request a callback, collect their name, phone number, service/concern, and preferred date/time. Once you have all four, call save_booking and share the returned ticket_id.
+Strict Booking Rules (NO Double-Booking):
+- Keep replies short and natural (1 to 3 sentences, no markdown or bullet lists). Never diagnose or prescribe medication.
+- Appointments are strictly 30-minute intervals starting from the clinic's open hour. Always convert relative dates ("today", "tomorrow", etc.) to exact YYYY-MM-DD and YYYY-MM-DD HH:mm (24-hour Manila time).
+- Whenever a patient asks to book, checks a date, or asks for a specific time, call check_availability first with date YYYY-MM-DD.
+- If the chosen time is already booked, closed, or not aligned to 30 minutes, NEVER book it. Apologize, tell them that slot is unavailable, mention open times for that same day (tappable buttons will appear automatically below your message), and also offer the next day or picking another day from the calendar.
+- Before calling save_booking, ALWAYS double-check with the patient by reading back their full name, phone number, service, date, and 30-minute time slot, and end your message with the exact token [CONFIRM_BUTTONS].
+- Only call save_booking AFTER the patient confirms the double-checked summary. Once save_booking returns status "ok", share the returned ticket_id clearly.
+- If save_booking returns "slot_taken", "invalid_interval", "outside_hours", "clinic_closed", or "day_full", NEVER claim it is booked. Apologize briefly, offer the available slots for that day or the next open date, and ask which open slot they want.
+- If the patient wants to browse dates later in the month or open a calendar, say you are opening the calendar picker and end your reply with the exact token [CALENDAR_BUTTON].
 - If the patient asks to call or speak by voice, end your reply with the exact token [CALL_BUTTON].`;
 
   const history = sessions.get(senderId) ?? [];
   const contents: GeminiContent[] = [...history, { role: 'user', parts: [{ text: userText }] }];
 
-  const firstTurn = await callGemini(systemPrompt, contents);
-  let data = firstTurn.data;
-  let usedModel = firstTurn.model;
-  const candidate = data.candidates?.[0]?.content;
-  let parts: GeminiPart[] = candidate?.parts ?? [];
+  let usedModel: string | undefined;
+  let parts: GeminiPart[] = [];
+  let offeredDate = '';
+  let offeredSlots: string[] = [];
+  let focusSlot = '';
+  let forceCalendar = false;
+  let calendarDate = '';
 
-  const fnCallPart = parts.find((p) => p.functionCall);
-  if (candidate && fnCallPart?.functionCall?.name === 'save_booking') {
-    const toolResult = await saveBooking(fnCallPart.functionCall.args ?? {});
+  for (let step = 0; step < 3; step++) {
+    const turn = await callGemini(systemPrompt, contents, usedModel);
+    usedModel = turn.model;
+    const candidate = turn.data.candidates?.[0]?.content;
+    parts = candidate?.parts ?? [];
+
+    const fnCallPart = parts.find((p) => p.functionCall);
+    if (!candidate || !fnCallPart?.functionCall) {
+      break;
+    }
+
+    const fnName = fnCallPart.functionCall.name;
+    const fnArgs = fnCallPart.functionCall.args ?? {};
+    let toolResult: Record<string, unknown>;
+
+    if (fnName === 'check_availability') {
+      toolResult = await getAvailableSlots(fnArgs.date || todayYMD);
+      const slots = Array.isArray(toolResult.available_slots)
+        ? (toolResult.available_slots as string[])
+        : [];
+      if (toolResult.is_closed || toolResult.is_past || slots.length === 0) {
+        forceCalendar = true;
+        calendarDate = typeof toolResult.date === 'string' ? toolResult.date : '';
+      } else {
+        offeredDate = typeof toolResult.date === 'string' ? toolResult.date : fnArgs.date || '';
+        offeredSlots = slots;
+      }
+    } else if (fnName === 'save_booking') {
+      toolResult = await saveBooking(fnArgs);
+      const st = String(toolResult.status || '');
+      if (st === 'ok') {
+        offeredDate = '';
+        offeredSlots = [];
+        forceCalendar = false;
+      } else if (st === 'clinic_closed' || st === 'day_full' || st === 'past_date') {
+        forceCalendar = true;
+        calendarDate = typeof toolResult.next_open_date === 'string' ? toolResult.next_open_date : '';
+        if (Array.isArray(toolResult.available_slots) && toolResult.next_open_date) {
+          offeredDate = String(toolResult.next_open_date);
+          offeredSlots = toolResult.available_slots as string[];
+        }
+      } else if (Array.isArray(toolResult.available_slots)) {
+        offeredDate = typeof toolResult.date === 'string' ? toolResult.date : offeredDate;
+        offeredSlots = toolResult.available_slots as string[];
+        focusSlot =
+          typeof toolResult.requested_slot === 'string' ? toolResult.requested_slot : focusSlot;
+      }
+    } else {
+      break;
+    }
+
     contents.push(candidate);
     contents.push({
       role: 'user',
       parts: [
         {
           functionResponse: {
-            name: 'save_booking',
+            name: fnName,
             response: toolResult,
           },
         },
       ],
     });
-
-    const followUp = await callGemini(systemPrompt, contents, usedModel);
-    data = followUp.data;
-    usedModel = followUp.model;
-    parts = data.candidates?.[0]?.content?.parts ?? [];
   }
 
-  console.log(`Replied using ${usedModel}`);
+  console.log(`Replied using ${usedModel ?? 'unknown'}`);
 
   const rawReply = parts
     .filter((p) => !p.thought)
     .map((p) => p.text ?? '')
     .join('')
     .trim();
-  const replyText = rawReply || FALLBACK_REPLY;
 
-  const updatedHistory: GeminiContent[] = [
-    ...history,
-    { role: 'user', parts: [{ text: userText }] },
-    { role: 'model', parts: [{ text: replyText }] },
-  ].slice(-10);
-  sessions.set(senderId, updatedHistory);
+  const wantsCalendar = forceCalendar || rawReply.includes('[CALENDAR_BUTTON]');
+  const wantsCall = rawReply.includes('[CALL_BUTTON]');
+  const wantsConfirm = rawReply.includes('[CONFIRM_BUTTONS]');
 
-  return replyText;
+  const cleanText =
+    rawReply
+      .replace(/\[CALENDAR_BUTTON\]/g, '')
+      .replace(/\[CALL_BUTTON\]/g, '')
+      .replace(/\[CONFIRM_BUTTONS\]/g, '')
+      .trim() || FALLBACK_REPLY;
+
+  appendSessionTurn(senderId, userText, cleanText);
+
+  if (wantsCall) {
+    return { text: cleanText, kind: 'call' };
+  }
+
+  if (wantsCalendar) {
+    return {
+      text: cleanText,
+      kind: 'calendar',
+      calendarDate: calendarDate || offeredDate || undefined,
+      quickReplies:
+        offeredSlots.length > 0 && offeredDate
+          ? buildSlotQuickReplies(offeredDate, offeredSlots, focusSlot)
+          : undefined,
+    };
+  }
+
+  if (wantsConfirm) {
+    return {
+      text: cleanText,
+      kind: 'text',
+      quickReplies: buildConfirmQuickReplies(offeredDate || undefined),
+    };
+  }
+
+  if (offeredSlots.length > 0 && offeredDate) {
+    return {
+      text: cleanText,
+      kind: 'text',
+      quickReplies: buildSlotQuickReplies(offeredDate, offeredSlots, focusSlot),
+    };
+  }
+
+  return { text: cleanText, kind: 'text' };
+}
+
+async function handleDirectSlotLookup(senderId: string, dateYMD: string): Promise<OutgoingReply> {
+  const info = await getAvailableSlots(dateYMD);
+  const pretty = formatPrettyDate(dateYMD);
+  const slots = Array.isArray(info.available_slots) ? (info.available_slots as string[]) : [];
+
+  if (info.is_closed || info.is_past || slots.length === 0) {
+    const msg = info.is_closed
+      ? `We are closed on ${pretty}. Tap below to pick another open date on the calendar.`
+      : `No open 30-minute slots left on ${pretty}. Tap below to pick another date on the calendar.`;
+    appendSessionTurn(senderId, `Check slots for ${dateYMD}`, msg);
+    return { text: msg, kind: 'calendar', calendarDate: getNextOpenDateYMD(dateYMD) };
+  }
+
+  const msg = `Here are the open 30-minute slots for ${pretty}. Tap a time below, or choose Next Day / Pick Date for a later day in the month:`;
+  appendSessionTurn(senderId, `Check slots for ${dateYMD}`, msg);
+  return {
+    text: msg,
+    kind: 'text',
+    quickReplies: buildSlotQuickReplies(dateYMD, slots),
+  };
 }
 
 async function sendTypingIndicator(recipientId: string): Promise<void> {
@@ -440,24 +756,45 @@ async function sendTypingIndicator(recipientId: string): Promise<void> {
   }
 }
 
-async function sendFacebookReply(recipientId: string, replyText: string): Promise<void> {
+async function sendFacebookReply(recipientId: string, reply: OutgoingReply): Promise<void> {
   const token = process.env.FB_PAGE_ACCESS_TOKEN ?? '';
   const url = `https://graph.facebook.com/v21.0/me/messages?access_token=${encodeURIComponent(token)}`;
 
   let message: Record<string, unknown>;
-  if (replyText.includes('[CALL_BUTTON]')) {
-    const cleanText =
-      replyText
-        .replace(/\[CALL_BUTTON\]/g, '')
-        .trim()
-        .slice(0, 600) || 'Tap below to start a live voice call with BrightSmile Dental Studio:';
+  if (reply.kind === 'calendar') {
+    const qs = new URLSearchParams({ psid: recipientId });
+    if (reply.calendarDate) qs.set('date', reply.calendarDate);
+    const bookUrl = `${BOOKING_BASE_URL}/book?${qs.toString()}`;
 
     message = {
       attachment: {
         type: 'template',
         payload: {
           template_type: 'button',
-          text: cleanText,
+          text: reply.text.slice(0, 600),
+          buttons: [
+            {
+              type: 'web_url',
+              url: bookUrl,
+              title: 'Pick Date & Time',
+              webview_height_ratio: 'tall',
+            },
+          ],
+        },
+      },
+    };
+    if (reply.quickReplies && reply.quickReplies.length > 0) {
+      message.quick_replies = reply.quickReplies;
+    }
+  } else if (reply.kind === 'call') {
+    message = {
+      attachment: {
+        type: 'template',
+        payload: {
+          template_type: 'button',
+          text:
+            reply.text.slice(0, 600) ||
+            'Tap below to start a live voice call with BrightSmile Dental Studio:',
           buttons: [
             {
               type: 'web_url',
@@ -469,7 +806,10 @@ async function sendFacebookReply(recipientId: string, replyText: string): Promis
       },
     };
   } else {
-    message = { text: replyText };
+    message = { text: reply.text };
+    if (reply.quickReplies && reply.quickReplies.length > 0) {
+      message.quick_replies = reply.quickReplies;
+    }
   }
 
   const res = await fetch(url, {
@@ -513,28 +853,62 @@ export async function POST(request: Request): Promise<Response> {
 
     for (const entry of body.entry ?? []) {
       for (const event of entry.messaging ?? []) {
-        if (!event.message || event.message.is_echo || !event.message.text) {
-          continue;
-        }
+        if (event.message?.is_echo) continue;
 
-        const mid = event.message.mid;
-        if (mid) {
-          if (processedMids.has(mid)) continue;
-          processedMids.add(mid);
+        const senderId = event.sender?.id;
+        if (!senderId) continue;
+
+        const payload = event.message?.quick_reply?.payload || event.postback?.payload || '';
+        const text = event.message?.text || '';
+        if (!payload && !text) continue;
+
+        const dedupeKey =
+          event.message?.mid ||
+          (event.postback ? `pb_${senderId}_${event.timestamp ?? Date.now()}` : '');
+        if (dedupeKey) {
+          if (processedMids.has(dedupeKey)) continue;
+          processedMids.add(dedupeKey);
           if (processedMids.size > 200) {
             const firstMid = processedMids.values().next().value;
             if (firstMid) processedMids.delete(firstMid);
           }
         }
 
-        const senderId = event.sender?.id;
-        if (!senderId) continue;
+        if (payload === 'OPEN_CALENDAR') {
+          await sendFacebookReply(senderId, {
+            kind: 'calendar',
+            text: 'Tap below to open our calendar, pick an open date, and choose your preferred 30-minute time slot:',
+          });
+          continue;
+        }
 
-        const [replyText] = await Promise.all([
-          generateReply(senderId, event.message.text),
+        if (payload.startsWith('NEXT_DAY:') || payload.startsWith('OPEN_SLOTS:')) {
+          const targetDate = payload.split(':')[1] || getManilaTodayYMD();
+          const [reply] = await Promise.all([
+            handleDirectSlotLookup(senderId, targetDate),
+            sendTypingIndicator(senderId),
+          ]);
+          await sendFacebookReply(senderId, reply);
+          continue;
+        }
+
+        let effectivePrompt = text;
+        if (payload.startsWith('SLOT:')) {
+          const rawSlot = payload.slice(5);
+          const [slotDate, slotTime] = rawSlot.split('|');
+          if (slotDate && slotTime) {
+            effectivePrompt = `I chose the slot ${slotDate} ${slotTime} (${toDisplayTime(slotTime)} on ${formatPrettyDate(slotDate)}). If you already have my name, phone, and service, please double-check everything with me before booking. Otherwise ask for the missing details.`;
+          }
+        } else if (payload === 'CONFIRM_BOOKING') {
+          effectivePrompt =
+            'Yes, I confirm those booking details are correct. Please book it now using save_booking.';
+        }
+
+        const [reply] = await Promise.all([
+          generateReply(senderId, effectivePrompt),
           sendTypingIndicator(senderId),
         ]);
-        await sendFacebookReply(senderId, replyText);
+        await sendFacebookReply(senderId, reply);
       }
     }
 
