@@ -712,9 +712,7 @@ function BookingCalendarInner() {
           {step === 'done' && confirmation ? (
             <section style={styles.doneWrap}>
               <div style={styles.checkCircle}>&#10003;</div>
-              <h2 style={{ margin: 0, fontSize: 18, color: '#065f46' }}>
-                Appointment Confirmed!
-              </h2>
+              <h2 style={{ margin: 0, fontSize: 18, color: '#065f46' }}>Appointment Confirmed!</h2>
               <p style={{ margin: '6px 0 0', fontSize: 14, color: '#475569' }}>
                 Ticket ID: <strong>{confirmation.ticket_id}</strong>
               </p>
