@@ -15,7 +15,7 @@ const MODEL_COOLDOWN_MS = 2 * 60 * 1000;
 const SHEETS_ACTION_TIMEOUT_MS = 8500;
 const CLINIC_TIMEZONE = 'Asia/Manila';
 const FALLBACK_REPLY =
-  'Pasensya na po, may konting technical issue ngayon. Pakisubukan po ulit sandali.';
+  'Sorry, we are experiencing a brief technical issue right now. Please try again in a moment.';
 
 interface FreeTierModel {
   id: string;
@@ -61,6 +61,12 @@ interface QuickReply {
   content_type: 'text';
   title: string;
   payload: string;
+}
+
+interface BookingSummary {
+  ticket_id?: string;
+  customer_name?: string;
+  preferred_date?: string;
 }
 
 interface OutgoingReply {
@@ -111,9 +117,40 @@ const CLINIC_TOOLS = {
       },
     },
     {
+      name: 'lookup_booking',
+      description:
+        'Look up active bookings in Google Sheets by ticket_id, customer_name, contact, or date (YYYY-MM-DD). ALWAYS call this before confirming an existing appointment or cancelling one. Never guess from chat history.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          ticket_id: { type: 'STRING', description: 'Ticket ID such as SUP-8718' },
+          customer_name: { type: 'STRING', description: 'Patient full name or first name' },
+          contact: { type: 'STRING', description: 'Patient mobile phone number' },
+          date: { type: 'STRING', description: 'Optional appointment date YYYY-MM-DD' },
+        },
+      },
+    },
+    {
+      name: 'cancel_booking',
+      description:
+        'Cancel an existing active booking in Google Sheets and reopen its 30-minute slot. Call lookup_booking first and pass the exact ticket_id whenever known.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          ticket_id: { type: 'STRING', description: 'Exact Ticket ID such as SUP-8718' },
+          customer_name: { type: 'STRING', description: 'Patient full name' },
+          contact: { type: 'STRING', description: 'Patient mobile phone number' },
+          preferred_date: {
+            type: 'STRING',
+            description: 'Optional appointment date/time YYYY-MM-DD HH:mm',
+          },
+        },
+      },
+    },
+    {
       name: 'save_booking',
       description:
-        'Save a confirmed dental booking, reschedule, emergency slot, or callback request and return a ticket_id. ONLY call this AFTER checking the slot is open AND after the patient explicitly confirms their double-checked name, phone number, service, date, and 30-minute time slot.',
+        'Save a confirmed dental booking, reschedule, emergency slot, or callback request and return a ticket_id. ONLY call this AFTER checking the slot is open AND after the patient explicitly confirms their double-checked name, phone number, service, date, and 30-minute time slot. Never use this for cancellations.',
       parameters: {
         type: 'OBJECT',
         properties: {
@@ -271,6 +308,28 @@ function buildConfirmQuickReplies(date?: string): QuickReply[] {
   ];
 }
 
+function buildCancelQuickReplies(bookings: BookingSummary[]): QuickReply[] {
+  const replies: QuickReply[] = [];
+  for (const b of bookings) {
+    const tid = (b.ticket_id || '').trim();
+    if (!tid) continue;
+    replies.push({
+      content_type: 'text',
+      title: `Cancel ${tid}`.slice(0, 20),
+      payload: `CANCEL_TICKET:${tid}`,
+    });
+    if (replies.length >= 10) break;
+  }
+  if (replies.length > 0) {
+    replies.push({
+      content_type: 'text',
+      title: 'Keep Booking',
+      payload: 'KEEP_BOOKING',
+    });
+  }
+  return replies.slice(0, 13);
+}
+
 function appendSessionTurn(senderId: string, userText: string, modelText: string): void {
   const history = sessions.get(senderId) ?? [];
   const updated: GeminiContent[] = [
@@ -314,11 +373,12 @@ async function getAvailableSlots(date: string): Promise<Record<string, unknown>>
     return { status: 'error', message: 'Booking service is not configured.' };
   }
 
-  const sep = sheetsUrl.includes('?') ? '&' : '?';
-  const url = `${sheetsUrl}${sep}action=slots&date=${encodeURIComponent(date)}`;
+  const url = new URL(sheetsUrl);
+  url.searchParams.set('action', 'slots');
+  url.searchParams.set('date', date);
 
   try {
-    const res = await fetch(url, {
+    const res = await fetch(url.toString(), {
       redirect: 'follow',
       cache: 'no-store',
       signal: AbortSignal.timeout(SHEETS_ACTION_TIMEOUT_MS),
@@ -327,6 +387,59 @@ async function getAvailableSlots(date: string): Promise<Record<string, unknown>>
   } catch (err) {
     console.error('Failed to check slots:', err);
     return { status: 'error', message: 'Could not check open slots right now.' };
+  }
+}
+
+async function lookupBooking(args: Record<string, string>): Promise<Record<string, unknown>> {
+  const sheetsUrl = process.env.SHEETS_API_URL;
+  if (!sheetsUrl) {
+    return { status: 'error', message: 'Booking service is not configured.' };
+  }
+
+  const url = new URL(sheetsUrl);
+  url.searchParams.set('action', 'lookup');
+  if (args.ticket_id?.trim()) url.searchParams.set('ticket_id', args.ticket_id.trim());
+  if (args.customer_name?.trim()) url.searchParams.set('customer_name', args.customer_name.trim());
+  if (args.contact?.trim()) url.searchParams.set('contact', args.contact.trim());
+  if (args.date?.trim()) url.searchParams.set('date', args.date.trim());
+
+  try {
+    const res = await fetch(url.toString(), {
+      redirect: 'follow',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(SHEETS_ACTION_TIMEOUT_MS),
+    });
+    return (await res.json()) as Record<string, unknown>;
+  } catch (err) {
+    console.error('Failed to look up booking:', err);
+    return { status: 'error', message: 'Could not look up bookings right now.' };
+  }
+}
+
+async function cancelBooking(args: Record<string, string>): Promise<Record<string, unknown>> {
+  const sheetsUrl = process.env.SHEETS_API_URL;
+  if (!sheetsUrl) {
+    return { status: 'error', message: 'Booking service is not configured.' };
+  }
+
+  try {
+    const res = await fetch(sheetsUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(SHEETS_ACTION_TIMEOUT_MS),
+      body: JSON.stringify({
+        action: 'cancel',
+        ticket_id: args.ticket_id?.trim() || '',
+        customer_name: args.customer_name?.trim() || '',
+        contact: args.contact?.trim() || '',
+        preferred_date: args.preferred_date?.trim() || '',
+      }),
+    });
+    return (await res.json()) as Record<string, unknown>;
+  } catch (err) {
+    console.error('Failed to cancel booking:', err);
+    return { status: 'error', message: 'Could not cancel right now. Please try again.' };
   }
 }
 
@@ -566,7 +679,7 @@ async function generateReply(senderId: string, userText: string): Promise<Outgoi
 
   const systemPrompt = `You are the friendly front-desk assistant for BrightSmile Dental Studio on Facebook Messenger.
 Current date and time in Manila (Asia/Manila): ${nowLabel} (today is ${todayYMD}).
-Match the patient's language (English or polite Tagalog/Taglish).
+Reply in natural, warm, polite English throughout the entire conversation.
 
 Always answer strictly from this live clinic database:
 ${liveFaq || "Clinic details are temporarily unavailable. Offer to take the patient's details for a callback."}
@@ -579,6 +692,14 @@ Strict Booking Rules (NO Double-Booking):
 - Before calling save_booking, ALWAYS double-check with the patient by reading back their full name, phone number, service, date, and 30-minute time slot, and end your message with the exact token [CONFIRM_BUTTONS].
 - Only call save_booking AFTER the patient confirms the double-checked summary. Once save_booking returns status "ok", share the returned ticket_id clearly.
 - If save_booking returns "slot_taken", "invalid_interval", "outside_hours", "clinic_closed", or "day_full", NEVER claim it is booked. Apologize briefly, offer the available slots for that day or the next open date, and ask which open slot they want.
+
+Booking Lookup & Cancellation Rules:
+- Whenever a patient asks to check, confirm, or cancel an existing appointment, ALWAYS call lookup_booking FIRST using their ticket ID, full name, or phone number (use what you already know from the chat, or ask for one of those if you do not have it yet). NEVER guess or rely on chat history alone.
+- If the patient wants to cancel and lookup_booking finds 1 or more active bookings (and they did not already tap a cancel confirmation button or specify the exact ticket ID to cancel), read back the matching ticket ID(s), service, and date/time, ask them to tap which booking to cancel, and end your message with the exact token [CANCEL_BUTTONS].
+- When the patient confirms the cancellation or explicitly gives the exact ticket ID to cancel, call cancel_booking with that exact ticket_id.
+- NEVER use save_booking for cancellations, and NEVER claim a booking is cancelled unless cancel_booking returns status "ok".
+
+Special UI Tokens:
 - If the patient wants to browse dates later in the month or open a calendar, say you are opening the calendar picker and end your reply with the exact token [CALENDAR_BUTTON].
 - If the patient asks to call or speak by voice, end your reply with the exact token [CALL_BUTTON].`;
 
@@ -592,8 +713,10 @@ Strict Booking Rules (NO Double-Booking):
   let focusSlot = '';
   let forceCalendar = false;
   let calendarDate = '';
+  let lookupBookings: BookingSummary[] = [];
+  let forceCancelButtons = false;
 
-  for (let step = 0; step < 3; step++) {
+  for (let step = 0; step < 4; step++) {
     const turn = await callGemini(systemPrompt, contents, usedModel);
     usedModel = turn.model;
     const candidate = turn.data.candidates?.[0]?.content;
@@ -619,6 +742,24 @@ Strict Booking Rules (NO Double-Booking):
       } else {
         offeredDate = typeof toolResult.date === 'string' ? toolResult.date : fnArgs.date || '';
         offeredSlots = slots;
+      }
+    } else if (fnName === 'lookup_booking') {
+      toolResult = await lookupBooking(fnArgs);
+      if (Array.isArray(toolResult.bookings)) {
+        lookupBookings = toolResult.bookings as BookingSummary[];
+      }
+    } else if (fnName === 'cancel_booking') {
+      toolResult = await cancelBooking(fnArgs);
+      const st = String(toolResult.status || '');
+      if (st === 'ok') {
+        offeredDate = '';
+        offeredSlots = [];
+        forceCalendar = false;
+        lookupBookings = [];
+        forceCancelButtons = false;
+      } else if (st === 'multiple_matches' && Array.isArray(toolResult.bookings)) {
+        lookupBookings = toolResult.bookings as BookingSummary[];
+        forceCancelButtons = true;
       }
     } else if (fnName === 'save_booking') {
       toolResult = await saveBooking(fnArgs);
@@ -670,18 +811,31 @@ Strict Booking Rules (NO Double-Booking):
   const wantsCalendar = forceCalendar || rawReply.includes('[CALENDAR_BUTTON]');
   const wantsCall = rawReply.includes('[CALL_BUTTON]');
   const wantsConfirm = rawReply.includes('[CONFIRM_BUTTONS]');
+  const wantsCancel = forceCancelButtons || rawReply.includes('[CANCEL_BUTTONS]');
 
   const cleanText =
     rawReply
       .replace(/\[CALENDAR_BUTTON\]/g, '')
       .replace(/\[CALL_BUTTON\]/g, '')
       .replace(/\[CONFIRM_BUTTONS\]/g, '')
+      .replace(/\[CANCEL_BUTTONS\]/g, '')
       .trim() || FALLBACK_REPLY;
 
   appendSessionTurn(senderId, userText, cleanText);
 
   if (wantsCall) {
     return { text: cleanText, kind: 'call' };
+  }
+
+  if (wantsCancel && lookupBookings.length > 0) {
+    const cancelReplies = buildCancelQuickReplies(lookupBookings);
+    if (cancelReplies.length > 0) {
+      return {
+        text: cleanText,
+        kind: 'text',
+        quickReplies: cancelReplies,
+      };
+    }
   }
 
   if (wantsCalendar) {
@@ -902,6 +1056,13 @@ export async function POST(request: Request): Promise<Response> {
         } else if (payload === 'CONFIRM_BOOKING') {
           effectivePrompt =
             'Yes, I confirm those booking details are correct. Please book it now using save_booking.';
+        } else if (payload.startsWith('CANCEL_TICKET:')) {
+          const ticketId = payload.slice('CANCEL_TICKET:'.length).trim();
+          if (ticketId) {
+            effectivePrompt = `Yes, I confirm. Please cancel my booking ${ticketId} now using cancel_booking.`;
+          }
+        } else if (payload === 'KEEP_BOOKING') {
+          effectivePrompt = 'Never mind, please keep my booking as confirmed.';
         }
 
         const [reply] = await Promise.all([
